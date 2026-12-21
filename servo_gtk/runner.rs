@@ -718,7 +718,7 @@ fn load_status_to_event(status: LoadStatus, url: String) -> Option<ServoEvent> {
         LoadStatus::Started => Some(ServoEvent {
             event: Some(servo_event::Event::LoadStart(LoadStart { url })),
         }),
-        LoadStatus::Complete => Some(ServoEvent {
+        LoadStatus::Complete | LoadStatus::Stopped => Some(ServoEvent {
             event: Some(servo_event::Event::LoadEnd(LoadEnd { url })),
         }),
         LoadStatus::HeadParsed => None,
