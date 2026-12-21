@@ -748,7 +748,7 @@ fn image_bytes_to_rgba8(
                 return None;
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for px in data[..pixel_count * 4].chunks_exact(4) {
+            for px in data[..pixel_count * 4].as_chunks::<4>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
             Some(out)
@@ -758,7 +758,7 @@ fn image_bytes_to_rgba8(
                 return None;
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for px in data[..pixel_count * 3].chunks_exact(3) {
+            for px in data[..pixel_count * 3].as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             Some(out)
@@ -768,7 +768,7 @@ fn image_bytes_to_rgba8(
                 return None;
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for px in data[..pixel_count * 2].chunks_exact(2) {
+            for px in data[..pixel_count * 2].as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             Some(out)
