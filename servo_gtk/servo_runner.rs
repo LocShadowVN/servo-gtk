@@ -14,6 +14,8 @@ use std::time::Duration;
 use crate::proto_ipc::{ServoAction, ServoEvent, servo_action};
 
 const G_LOG_DOMAIN: &str = "ServoGtk";
+const MAX_IPC_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STDIN_BATCH_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub enum LogLevel {
@@ -44,8 +46,16 @@ pub struct ServoRunner {
 #[allow(clippy::new_without_default)]
 impl ServoRunner {
     pub fn new() -> Self {
+        Self::new_with_user_agent(None)
+    }
+
+    pub fn new_with_user_agent(user_agent: Option<&str>) -> Self {
         let launcher =
             SubprocessLauncher::new(SubprocessFlags::STDIN_PIPE | SubprocessFlags::STDOUT_PIPE);
+
+        if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            launcher.setenv("KESTREL_USER_AGENT", ua, true);
+        }
 
         let current_exe = std::env::current_exe().expect("Failed to get current executable path");
         let subprocess = launcher
@@ -65,9 +75,17 @@ impl ServoRunner {
             #[strong]
             stdin,
             async move {
-                while let Ok(framed) = frame_receiver.recv().await {
+                while let Ok(mut batch) = frame_receiver.recv().await {
+                    // Drain queued IPC commands into a single write syscall to avoid
+                    // saturating the GTK main loop under high-rate mouse/scroll input.
+                    while batch.len() < MAX_STDIN_BATCH_BYTES {
+                        match frame_receiver.try_recv() {
+                            Ok(next) => batch.extend_from_slice(&next),
+                            Err(_) => break,
+                        }
+                    }
                     if stdin
-                        .write_all_future(framed, glib::Priority::DEFAULT)
+                        .write_all_future(batch, glib::Priority::DEFAULT)
                         .await
                         .is_err()
                     {
@@ -83,22 +101,30 @@ impl ServoRunner {
             stdout,
             async move {
                 let mut len_buf = vec![0u8; 4];
-                while let Ok((returned_len_buf, _, _)) = stdout
+                while let Ok((returned_len_buf, bytes_read, err)) = stdout
                     .read_all_future(len_buf, glib::Priority::DEFAULT)
                     .await
                 {
+                    if err.is_some() || bytes_read != 4 {
+                        break;
+                    }
                     len_buf = returned_len_buf;
-                    let len =
-                        u32::from_le_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]])
-                            as usize;
+                    let len = u32::from_le_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]])
+                        as usize;
+                    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+                        break;
+                    }
 
                     let msg_buf = vec![0u8; len];
-                    let Ok((msg_buf, _, _)) = stdout
+                    let Ok((msg_buf, msg_read, msg_err)) = stdout
                         .read_all_future(msg_buf, glib::Priority::DEFAULT)
                         .await
                     else {
                         break;
                     };
+                    if msg_err.is_some() || msg_read != len {
+                        break;
+                    }
 
                     if let Ok(event) = ServoEvent::decode_from_slice(&msg_buf)
                         && event_sender.send(event).await.is_err()
@@ -413,6 +439,30 @@ impl ServoRunner {
         });
     }
 
+    pub fn set_theme(&self, dark: bool) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::SetTheme(crate::proto_ipc::SetTheme {
+                dark,
+            })),
+        });
+    }
+
+    pub fn set_focused(&self, focused: bool) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::SetFocused(
+                crate::proto_ipc::SetFocused { focused },
+            )),
+        });
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::SetVisible(
+                crate::proto_ipc::SetVisible { visible },
+            )),
+        });
+    }
+
     pub fn ping(&self) {
         self.send_action(ServoAction {
             action: Some(servo_action::Action::Ping(crate::proto_ipc::Ping {})),
@@ -510,6 +560,27 @@ impl ServoRunner {
         });
     }
 
+    pub fn send_select_element_response(
+        &self,
+        request_id: u64,
+        confirmed: bool,
+        selected_ids: Vec<u32>,
+    ) {
+        self.send_action(ServoAction {
+            action: Some(servo_action::Action::Response(
+                crate::proto_ipc::ServoResponse {
+                    request_id,
+                    payload: Some(crate::proto_ipc::servo_response::Payload::SelectElement(
+                        crate::proto_ipc::SelectElementResponse {
+                            confirmed,
+                            selected_ids,
+                        },
+                    )),
+                },
+            )),
+        });
+    }
+
     pub fn handle_log_message(&self, level: LogLevel, message: &str) {
         match level {
             LogLevel::Debug => {
@@ -530,12 +601,19 @@ impl ServoRunner {
 
 impl Drop for ServoRunner {
     fn drop(&mut self) {
+        let child_pid = self.subprocess.identifier().map(|s| s.to_string());
         self.shutdown();
         self.frame_sender.close();
         let sub = self.subprocess.clone();
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
             if sub.identifier().is_some() {
                 sub.force_exit();
+            }
+            if let Some(pid) = child_pid {
+                for idx in 0..crate::runner::SHM_SLOTS {
+                    let path = format!("/dev/shm/kestrel-frame-{pid}-{idx}.raw");
+                    let _ = std::fs::remove_file(path);
+                }
             }
         });
     }

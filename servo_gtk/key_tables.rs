@@ -4,7 +4,33 @@
 
 use glib::translate::{FromGlib, IntoGlib};
 use gtk::gdk;
+use keyboard_types::Modifiers;
 use std::collections::HashMap;
+
+/// Convert GTK/GDK [`gdk::ModifierType`] bitflags into [`keyboard_types::Modifiers`]
+/// bitflags expected by Servo. GDK and `keyboard-types` assign completely different bit
+/// positions (e.g. GDK `SHIFT_MASK` is `0x01`, whereas `keyboard_types::Modifiers::ALT`
+/// is `0x01`), so raw `.bits()` forwarding scrambles Ctrl/Shift/Alt shortcuts.
+pub fn gdk_modifiers_to_keyboard_types(state: gdk::ModifierType) -> u32 {
+    let mut mods = Modifiers::empty();
+    if state.contains(gdk::ModifierType::SHIFT_MASK) {
+        mods |= Modifiers::SHIFT;
+    }
+    if state.contains(gdk::ModifierType::LOCK_MASK) {
+        mods |= Modifiers::CAPS_LOCK;
+    }
+    if state.contains(gdk::ModifierType::CONTROL_MASK) {
+        mods |= Modifiers::CONTROL;
+    }
+    if state.contains(gdk::ModifierType::ALT_MASK) {
+        mods |= Modifiers::ALT;
+    }
+    if state.contains(gdk::ModifierType::SUPER_MASK) || state.contains(gdk::ModifierType::META_MASK)
+    {
+        mods |= Modifiers::META;
+    }
+    mods.bits()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyLocation {
@@ -678,5 +704,33 @@ mod tests {
         assert_eq!(name, "5");
         assert!(is_character);
         assert_eq!(location, KeyLocation::Numpad);
+    }
+
+    #[test]
+    fn maps_gdk_modifiers_to_keyboard_types_bits() {
+        let ctrl = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::CONTROL_MASK,
+        ));
+        assert_eq!(ctrl, Modifiers::CONTROL);
+
+        let shift = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::SHIFT_MASK,
+        ));
+        assert_eq!(shift, Modifiers::SHIFT);
+
+        let alt = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::ALT_MASK,
+        ));
+        assert_eq!(alt, Modifiers::ALT);
+
+        let combo = Modifiers::from_bits_truncate(gdk_modifiers_to_keyboard_types(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        ));
+        assert_eq!(
+            combo,
+            Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::META
+        );
     }
 }

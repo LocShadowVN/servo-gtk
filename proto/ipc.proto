@@ -35,7 +35,22 @@ message ServoAction {
     AdblockRulesUpdate update_adblock_rules = 29;
     SetAdblockLevel set_adblock_level = 30;
     SetAdblockBlob set_adblock_blob = 31;
+    SetTheme set_theme = 32;
+    SetFocused set_focused = 33;
+    SetVisible set_visible = 34;
   }
+}
+
+message SetTheme {
+  bool dark = 1;
+}
+
+message SetFocused {
+  bool focused = 1;
+}
+
+message SetVisible {
+  bool visible = 1;
 }
 
 // ============================================================
@@ -88,6 +103,7 @@ message ServoResponse {
     AuthResponse auth = 5;
     PermissionResponse permission = 6;
     ContextMenuResponse context_menu = 7;
+    SelectElementResponse select_element = 8;
   }
 }
 
@@ -117,6 +133,11 @@ message PermissionResponse {
 message ContextMenuResponse {
   bool selected = 1;
   uint32 index = 2;
+}
+
+message SelectElementResponse {
+  bool confirmed = 1;
+  repeated uint32 selected_ids = 2;
 }
 
 message SetZoomLevel {
@@ -229,7 +250,45 @@ message ServoEvent {
     CreateWebView create_web_view = 14;
     ContextMenuRequest context_menu_request = 15;
     AdblockBlocked adblock_blocked = 16;
+    FaviconChanged favicon_changed = 17;
+    StatusTextChanged status_text_changed = 18;
+    FullscreenChanged fullscreen_changed = 19;
+    CloseRequested close_requested = 20;
+    SelectElementRequest select_element_request = 21;
   }
+}
+
+message FaviconChanged {
+  bytes rgba_data = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+message StatusTextChanged {
+  string text = 1;
+}
+
+message FullscreenChanged {
+  bool fullscreen = 1;
+}
+
+message CloseRequested {
+}
+
+message SelectOption {
+  uint32 id = 1;
+  string label = 2;
+  bool disabled = 3;
+  bool selected = 4;
+  string group_label = 5;
+}
+
+message SelectElementRequest {
+  uint64 request_id = 1;
+  repeated SelectOption options = 2;
+  bool allow_multiple = 3;
+  int32 x = 4;
+  int32 y = 5;
 }
 
 message PingRequest {

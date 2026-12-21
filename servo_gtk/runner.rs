@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-//! Servo runner subprocess entry point — Tối ưu hóa với 4-Slot `/dev/shm` Shared Memory,
-//! đồng bộ `rendering_context.resize()`, điều tiết 60 FPS và tự động dọn dẹp tài nguyên khi đóng Tab.
+//! Servo runner subprocess entry point — Tối ưu hóa với 6-Slot `/dev/shm` Shared Memory,
+//! đồng bộ `rendering_context.resize()`, điều tiết 60 FPS thích ứng và tự động dọn dẹp tài nguyên khi đóng Tab.
 
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
@@ -19,9 +19,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use embedder_traits::{ContextMenuItem, WebViewPoint, WebViewVector};
+use embedder_traits::{
+    ContextMenuItem, PixelFormat, SelectElementOptionOrOptgroup, Theme, WebViewPoint, WebViewVector,
+};
 use euclid::{Point2D, Scale};
-use http::{HeaderMap, StatusCode};
 use keyboard_types::{Code, Key, KeyState, Location, Modifiers, NamedKey};
 use prost::Message;
 
@@ -32,7 +33,7 @@ use servo::{
 use servo::{
     ConsoleLogLevel, EventLoopWaker, LoadStatus, Preferences, UserContentManager, UserScript,
 };
-use servo::{ContextMenu, EmbedderControl, FilePicker, SimpleDialog};
+use servo::{ContextMenu, EmbedderControl, FilePicker, SelectElement, SimpleDialog};
 use servo::{
     DeviceIntRect, DeviceVector2D, InputEvent, KeyboardEvent, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseMoveEvent, Opts, Scroll, ServoBuilder,
@@ -45,13 +46,17 @@ use url::Url;
 
 use crate::adblock::{AdblockState, destination_to_resource_type};
 use crate::proto_ipc::{
-    AdblockBlocked, CursorChanged, FileChooserRequest, FrameReady, LoadEnd, LoadStart, LogLevel,
-    LogMessage, PingRequest, ScriptDialogKind, ScriptDialogRequest, ScriptMessage, ServoAction,
-    ServoEvent, TitleChanged, UrlChanged, servo_action, servo_event,
+    AdblockBlocked, CloseRequested, CursorChanged, FaviconChanged, FileChooserRequest, FrameReady,
+    FullscreenChanged, LoadEnd, LoadStart, LogLevel, LogMessage, PingRequest, ScriptDialogKind,
+    ScriptDialogRequest, ScriptMessage, SelectElementRequest, SelectOption, ServoAction,
+    ServoEvent, StatusTextChanged, TitleChanged, UrlChanged, servo_action, servo_event,
 };
 
 pub(crate) const SCRIPT_MESSAGE_PREFIX: &str = "__servo_gtk_msg__";
 pub(crate) const SHM_FRAME_PREFIX: &[u8] = b"KSHM:";
+pub(crate) const SHM_SLOTS: usize = 6;
+const MAX_FAVICON_DIM: u32 = 256;
+const POPUP_TTL: Duration = Duration::from_secs(10);
 
 pub const RUNNER_ARG: &str = "--servo-gtk-runner";
 
@@ -149,6 +154,7 @@ fn max_log_level() -> log::LevelFilter {
 #[derive(Clone)]
 struct EventPipe {
     file: Rc<File>,
+    buf: Rc<RefCell<Vec<u8>>>,
 }
 
 impl EventPipe {
@@ -160,23 +166,36 @@ impl EventPipe {
 
         Self {
             file: Rc::new(File::from(owned)),
+            buf: Rc::new(RefCell::new(Vec::with_capacity(1024))),
         }
     }
 
     fn send(&self, event: ServoEvent) -> std::io::Result<()> {
-        let encoded = event.encode_to_vec();
-        let len = (encoded.len() as u32).to_le_bytes();
+        let encoded_len = event.encoded_len();
+        let mut buf = self.buf.borrow_mut();
+        buf.clear();
+        buf.reserve(4 + encoded_len);
+        buf.extend_from_slice(&(encoded_len as u32).to_le_bytes());
+        event
+            .encode(&mut *buf)
+            .expect("encoding into a Vec cannot fail");
 
         let mut file = &*self.file;
-        file.write_all(&len)?;
-        file.write_all(&encoded)
+        file.write_all(&buf)
     }
 }
 
-/// Bộ đệm khung hình chia sẻ 4-slot xoay vòng trên `/dev/shm` (RAM tmpfs)
+/// Bộ đệm khung hình chia sẻ 6-slot xoay vòng trên `/dev/shm` (RAM tmpfs)
 /// giúp truyền 10MB-20MB pixel RGBA mỗi frame mà chỉ tốn ~40 bytes qua pipe IPC.
+struct ShmSlot {
+    path: PathBuf,
+    file: File,
+    allocated_len: usize,
+    marker: Vec<u8>,
+}
+
 struct ShmFrameBuffer {
-    slots: [Option<(PathBuf, File)>; 4],
+    slots: [Option<ShmSlot>; SHM_SLOTS],
     next_slot: usize,
 }
 
@@ -186,12 +205,12 @@ impl ShmFrameBuffer {
         let shm_dir = PathBuf::from("/dev/shm");
         if !shm_dir.is_dir() {
             return Self {
-                slots: [None, None, None, None],
+                slots: std::array::from_fn(|_| None),
                 next_slot: 0,
             };
         }
 
-        let open_slot = |idx: usize| -> Option<(PathBuf, File)> {
+        let open_slot = |idx: usize| -> Option<ShmSlot> {
             let path = shm_dir.join(format!("kestrel-frame-{pid}-{idx}.raw"));
             let file = OpenOptions::new()
                 .read(true)
@@ -200,11 +219,20 @@ impl ShmFrameBuffer {
                 .truncate(true)
                 .open(&path)
                 .ok()?;
-            Some((path, file))
+            let path_str = path.to_str()?;
+            let mut marker = Vec::with_capacity(SHM_FRAME_PREFIX.len() + path_str.len());
+            marker.extend_from_slice(SHM_FRAME_PREFIX);
+            marker.extend_from_slice(path_str.as_bytes());
+            Some(ShmSlot {
+                path,
+                file,
+                allocated_len: 0,
+                marker,
+            })
         };
 
         Self {
-            slots: [open_slot(0), open_slot(1), open_slot(2), open_slot(3)],
+            slots: std::array::from_fn(open_slot),
             next_slot: 0,
         }
     }
@@ -214,24 +242,22 @@ impl ShmFrameBuffer {
         let idx = self.next_slot;
         self.next_slot = (self.next_slot + 1) % self.slots.len();
 
-        let (path, file) = self.slots[idx].as_mut()?;
-        file.set_len(rgba.len() as u64).ok()?;
-        file.seek(SeekFrom::Start(0)).ok()?;
-        file.write_all(rgba).ok()?;
-
-        let path_str = path.to_str()?;
-        let mut marker = Vec::with_capacity(SHM_FRAME_PREFIX.len() + path_str.len());
-        marker.extend_from_slice(SHM_FRAME_PREFIX);
-        marker.extend_from_slice(path_str.as_bytes());
-        Some(marker)
+        let slot = self.slots[idx].as_mut()?;
+        if slot.allocated_len != rgba.len() {
+            slot.file.set_len(rgba.len() as u64).ok()?;
+            slot.allocated_len = rgba.len();
+        }
+        slot.file.seek(SeekFrom::Start(0)).ok()?;
+        slot.file.write_all(rgba).ok()?;
+        Some(slot.marker.clone())
     }
 }
 
 impl Drop for ShmFrameBuffer {
     fn drop(&mut self) {
         for slot in &mut self.slots {
-            if let Some((path, _)) = slot.take() {
-                let _ = std::fs::remove_file(path);
+            if let Some(s) = slot.take() {
+                let _ = std::fs::remove_file(s.path);
             }
         }
     }
@@ -248,12 +274,13 @@ struct ServoWebViewDelegate {
     pending_auth: Rc<RefCell<PendingRequests<AuthenticationRequest>>>,
     pending_permissions: Rc<RefCell<PendingRequests<ServoPermissionRequest>>>,
     pending_context_menus: Rc<RefCell<PendingRequests<ContextMenu>>>,
+    pending_selects: Rc<RefCell<PendingRequests<SelectElement>>>,
     popups: Rc<PopupState>,
 }
 
 #[derive(Default)]
 struct PopupState {
-    aux: RefCell<Vec<WebView>>,
+    aux: RefCell<Vec<(WebView, Instant)>>,
 }
 
 #[derive(Default)]
@@ -263,6 +290,7 @@ struct PendingState {
     auth: Rc<RefCell<PendingRequests<AuthenticationRequest>>>,
     permissions: Rc<RefCell<PendingRequests<ServoPermissionRequest>>>,
     context_menus: Rc<RefCell<PendingRequests<ContextMenu>>>,
+    selects: Rc<RefCell<PendingRequests<SelectElement>>>,
 }
 
 impl ServoWebViewDelegate {
@@ -286,6 +314,7 @@ impl ServoWebViewDelegate {
             pending_auth: pending.auth.clone(),
             pending_permissions: pending.permissions.clone(),
             pending_context_menus: pending.context_menus.clone(),
+            pending_selects: pending.selects.clone(),
             popups,
         }
     }
@@ -332,12 +361,7 @@ impl WebViewDelegate for ServoWebViewDelegate {
             };
             let _ = self.event_pipe.send(event);
 
-            let response = WebResourceResponse {
-                url: load.request.url.clone(),
-                headers: HeaderMap::new(),
-                status_code: StatusCode::OK,
-                status_message: Vec::new(),
-            };
+            let response = WebResourceResponse::new(load.request.url.clone().into_url());
             let intercepted = load.intercept(response);
             intercepted.cancel();
         }
@@ -413,6 +437,56 @@ impl WebViewDelegate for ServoWebViewDelegate {
         let _ = self.event_pipe.send(event);
     }
 
+    fn notify_status_text_changed(&self, _webview: WebView, status: Option<String>) {
+        let event = ServoEvent {
+            event: Some(servo_event::Event::StatusTextChanged(StatusTextChanged {
+                text: status.unwrap_or_default(),
+            })),
+        };
+        let _ = self.event_pipe.send(event);
+    }
+
+    fn notify_favicon_changed(&self, webview: WebView) {
+        let Some(img) = webview.favicon() else {
+            return;
+        };
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_FAVICON_DIM
+            || img.height > MAX_FAVICON_DIM
+        {
+            return;
+        }
+        let Some(rgba_data) = image_bytes_to_rgba8(img.data(), img.width, img.height, img.format)
+        else {
+            return;
+        };
+        let event = ServoEvent {
+            event: Some(servo_event::Event::FaviconChanged(FaviconChanged {
+                rgba_data,
+                width: img.width,
+                height: img.height,
+            })),
+        };
+        let _ = self.event_pipe.send(event);
+    }
+
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, is_fullscreen: bool) {
+        let event = ServoEvent {
+            event: Some(servo_event::Event::FullscreenChanged(FullscreenChanged {
+                fullscreen: is_fullscreen,
+            })),
+        };
+        let _ = self.event_pipe.send(event);
+    }
+
+    fn notify_closed(&self, _webview: WebView) {
+        let event = ServoEvent {
+            event: Some(servo_event::Event::CloseRequested(CloseRequested {})),
+        };
+        let _ = self.event_pipe.send(event);
+    }
+
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
         if let Some(event) = load_status_to_event(status, url) {
@@ -451,7 +525,7 @@ impl WebViewDelegate for ServoWebViewDelegate {
 
     fn request_create_new(&self, _parent_webview: WebView, request: CreateNewWebViewRequest) {
         let webview = request.builder(self.rendering_context.clone()).build();
-        self.popups.aux.borrow_mut().push(webview);
+        self.popups.aux.borrow_mut().push((webview, Instant::now()));
     }
 
     fn request_permission(&self, _webview: WebView, request: ServoPermissionRequest) {
@@ -551,6 +625,52 @@ impl WebViewDelegate for ServoWebViewDelegate {
                 };
                 let _ = self.event_pipe.send(event);
             }
+            EmbedderControl::SelectElement(select) => {
+                let position = select.position();
+                let selected_set = select.selected_options();
+                let allow_multiple = select.allow_select_multiple();
+                let mut options = Vec::new();
+                for entry in select.options() {
+                    match entry {
+                        SelectElementOptionOrOptgroup::Option(opt) => {
+                            options.push(SelectOption {
+                                id: opt.id as u32,
+                                label: opt.label.clone(),
+                                disabled: opt.is_disabled,
+                                selected: selected_set.contains(&opt.id),
+                                group_label: String::new(),
+                            });
+                        }
+                        SelectElementOptionOrOptgroup::Optgroup {
+                            label: grp,
+                            options: grp_opts,
+                        } => {
+                            for opt in grp_opts {
+                                options.push(SelectOption {
+                                    id: opt.id as u32,
+                                    label: opt.label.clone(),
+                                    disabled: opt.is_disabled,
+                                    selected: selected_set.contains(&opt.id),
+                                    group_label: grp.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let request_id = self.pending_selects.borrow_mut().insert(select);
+                let event = ServoEvent {
+                    event: Some(servo_event::Event::SelectElementRequest(
+                        SelectElementRequest {
+                            request_id,
+                            options,
+                            allow_multiple,
+                            x: position.min.x,
+                            y: position.max.y,
+                        },
+                    )),
+                };
+                let _ = self.event_pipe.send(event);
+            }
             _ => {
                 log::debug!("Unhandled embedder control; using default response");
             }
@@ -568,7 +688,10 @@ fn parse_script_message(message: &str) -> Option<ServoEvent> {
         None => "null".to_string(),
     };
     Some(ServoEvent {
-        event: Some(servo_event::Event::ScriptMessage(ScriptMessage { name, body })),
+        event: Some(servo_event::Event::ScriptMessage(ScriptMessage {
+            name,
+            body,
+        })),
     })
 }
 
@@ -603,9 +726,64 @@ fn load_status_to_event(status: LoadStatus, url: String) -> Option<ServoEvent> {
 }
 
 fn init_crypto() {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("Error initializing crypto provider");
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn image_bytes_to_rgba8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Option<Vec<u8>> {
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    match format {
+        PixelFormat::RGBA8 => {
+            if data.len() < pixel_count.checked_mul(4)? {
+                return None;
+            }
+            Some(data[..pixel_count * 4].to_vec())
+        }
+        PixelFormat::BGRA8 => {
+            if data.len() < pixel_count.checked_mul(4)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in data[..pixel_count * 4].chunks_exact(4) {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            Some(out)
+        }
+        PixelFormat::RGB8 => {
+            if data.len() < pixel_count.checked_mul(3)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in data[..pixel_count * 3].chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some(out)
+        }
+        PixelFormat::KA8 => {
+            if data.len() < pixel_count.checked_mul(2)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in data[..pixel_count * 2].chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            Some(out)
+        }
+        PixelFormat::K8 => {
+            if data.len() < pixel_count {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for &l in &data[..pixel_count] {
+                out.extend_from_slice(&[l, l, l, 255]);
+            }
+            Some(out)
+        }
+    }
 }
 
 fn spawn_stdin_channel(tx: Sender<RunnerSignal>) {
@@ -898,6 +1076,7 @@ pub fn run() {
     let mut user_scripts: Vec<Rc<UserScript>> = Vec::new();
     let mut user_style_sheets: Vec<Rc<UserStyleSheet>> = Vec::new();
     let mut pending_pings: PendingRequests<()> = PendingRequests::new();
+    let mut is_visible = true;
 
     'event_loop: loop {
         while let Ok(log_message) = log_receiver.try_recv() {
@@ -907,8 +1086,14 @@ pub fn run() {
             let _ = event_pipe.send(event);
         }
 
+        let wait_timeout = if is_visible && frame_dirty.get() {
+            MIN_FRAME_INTERVAL.saturating_sub(last_paint_time.elapsed())
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+
         let mut pending = Vec::new();
-        match receiver.recv_timeout(IDLE_POLL_INTERVAL) {
+        match receiver.recv_timeout(wait_timeout) {
             Ok(RunnerSignal::Action(action)) => push_coalesced_input(&mut pending, action),
             Ok(RunnerSignal::Wake) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1163,6 +1348,29 @@ pub fn run() {
                         }
                     }
                 }
+                servo_action::Action::SetTheme(set_theme) => {
+                    let theme = if set_theme.dark {
+                        Theme::Dark
+                    } else {
+                        Theme::Light
+                    };
+                    webview.notify_theme_change(theme);
+                    frame_dirty.set(true);
+                }
+                servo_action::Action::SetFocused(set_focused) => {
+                    webview.set_focused(set_focused.focused);
+                }
+                servo_action::Action::SetVisible(set_visible) => {
+                    if is_visible != set_visible.visible {
+                        is_visible = set_visible.visible;
+                        if is_visible {
+                            webview.show();
+                            frame_dirty.set(true);
+                        } else {
+                            webview.hide();
+                        }
+                    }
+                }
                 servo_action::Action::Ping(_) => {
                     let request_id = pending_pings.insert(());
                     let event = ServoEvent {
@@ -1241,6 +1449,26 @@ pub fn run() {
                                 ),
                             }
                         }
+                        Some(crate::proto_ipc::servo_response::Payload::SelectElement(answer)) => {
+                            let select = pending_state.selects.borrow_mut().take(request_id);
+                            match select {
+                                Some(mut select) => {
+                                    if answer.confirmed {
+                                        let ids: Vec<usize> = answer
+                                            .selected_ids
+                                            .into_iter()
+                                            .map(|id| id as usize)
+                                            .collect();
+                                        select.select(ids);
+                                        select.submit();
+                                    }
+                                    // Dropping without submit dismisses the select control cleanly.
+                                }
+                                None => log::warn!(
+                                    "Received select element response for unknown request id {request_id}"
+                                ),
+                            }
+                        }
                         None => {
                             log::warn!("Received response with no payload for id {request_id}");
                         }
@@ -1252,7 +1480,7 @@ pub fn run() {
         servo.spin_event_loop();
 
         // Coalesced frame paint & readback: điều tiết tối đa ~60 FPS và truyền qua `/dev/shm`
-        if frame_dirty.get() && last_paint_time.elapsed() >= MIN_FRAME_INTERVAL {
+        if is_visible && frame_dirty.get() && last_paint_time.elapsed() >= MIN_FRAME_INTERVAL {
             frame_dirty.set(false);
             last_paint_time = Instant::now();
 
@@ -1283,11 +1511,11 @@ pub fn run() {
 
         {
             let mut aux = popups.aux.borrow_mut();
-            aux.retain(|webview| match webview.url() {
+            aux.retain(|(webview, created_at)| match webview.url() {
                 Some(url) => {
                     let url = url.to_string();
                     if url.is_empty() || url == "about:blank" {
-                        return true;
+                        return created_at.elapsed() < POPUP_TTL;
                     }
                     log::info!("Popup requested; surfacing new WebView for {url}");
                     let event = ServoEvent {
@@ -1298,8 +1526,31 @@ pub fn run() {
                     let _ = event_pipe.send(event);
                     false
                 }
-                None => true,
+                None => created_at.elapsed() < POPUP_TTL,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_bgra8_and_rgb8_favicon_to_rgba8() {
+        let bgra = [10u8, 20, 30, 255];
+        assert_eq!(
+            image_bytes_to_rgba8(&bgra, 1, 1, PixelFormat::BGRA8),
+            Some(vec![30, 20, 10, 255])
+        );
+        let rgb = [10u8, 20, 30];
+        assert_eq!(
+            image_bytes_to_rgba8(&rgb, 1, 1, PixelFormat::RGB8),
+            Some(vec![10, 20, 30, 255])
+        );
+        assert_eq!(
+            image_bytes_to_rgba8(&[1, 2], 1, 1, PixelFormat::RGBA8),
+            None
+        );
     }
 }

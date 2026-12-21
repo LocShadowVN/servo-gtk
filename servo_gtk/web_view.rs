@@ -2,10 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use crate::key_tables::KeyTables;
+use crate::key_tables::{KeyTables, gdk_modifiers_to_keyboard_types};
 use crate::proto_ipc::{
     AuthRequest, ContextMenuRequest, FileChooserRequest, PermissionRequest, ScriptDialogKind,
-    ScriptDialogRequest, ServoEvent, servo_event,
+    ScriptDialogRequest, SelectElementRequest, ServoEvent, servo_event,
 };
 use crate::runner::SHM_FRAME_PREFIX;
 use crate::servo_runner::{LogLevel, ServoRunner};
@@ -21,6 +21,10 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 const G_LOG_DOMAIN: &str = "ServoGtk";
+
+thread_local! {
+    static PENDING_USER_AGENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 fn logical_to_device(value: f64, scale: f64) -> f64 {
     value * if scale > 0.0 { scale } else { 1.0 }
@@ -42,10 +46,12 @@ mod imp {
     pub struct WebView {
         pub servo_runner: RefCell<Option<Rc<ServoRunner>>>,
         pub memory_texture: RefCell<Option<gdk::MemoryTexture>>,
+        pub favicon_texture: RefCell<Option<gdk::MemoryTexture>>,
         pub key_tables: KeyTables,
         pub user_content_manager: RefCell<Option<UserContentManager>>,
         pub last_size: Cell<(u32, u32)>,
         pub last_scale: Cell<f64>,
+        pub last_motion_pos: Cell<(i32, i32)>,
 
         #[property(get, name = "uri", nullable)]
         pub uri: RefCell<Option<String>>,
@@ -109,6 +115,14 @@ mod imp {
                     Signal::builder("adblock-blocked")
                         .param_types([String::static_type(), String::static_type()])
                         .build(),
+                    Signal::builder("favicon-changed").build(),
+                    Signal::builder("status-text-changed")
+                        .param_types([String::static_type()])
+                        .build(),
+                    Signal::builder("fullscreen-changed")
+                        .param_types([bool::static_type()])
+                        .build(),
+                    Signal::builder("close-requested").build(),
                 ]
             })
         }
@@ -118,19 +132,36 @@ mod imp {
 
             self.zoom_level.set(1.0);
             self.last_scale.set(1.0);
+            self.last_motion_pos.set((i32::MIN, i32::MIN));
 
-            let servo_runner = ServoRunner::new();
+            let pending_ua = PENDING_USER_AGENT.with(|slot| slot.borrow_mut().take());
+            let servo_runner = ServoRunner::new_with_user_agent(pending_ua.as_deref());
             let event_receiver = servo_runner.event_receiver();
 
             self.servo_runner.replace(Some(Rc::new(servo_runner)));
 
             let obj_weak = self.obj().downgrade();
             glib::spawn_future_local(async move {
-                while let Ok(event) = event_receiver.recv().await {
-                    if let Some(obj) = obj_weak.upgrade() {
-                        obj.process_servo_event(event);
-                    } else {
+                while let Ok(first_event) = event_receiver.recv().await {
+                    let Some(obj) = obj_weak.upgrade() else {
                         break;
+                    };
+                    // Drain queued events and coalesce consecutive FrameReady events so GTK
+                    // only uploads the newest SHM frame, eliminating frame-queue lag.
+                    let mut latest_frame: Option<ServoEvent> = None;
+                    let mut batch = vec![first_event];
+                    while let Ok(ev) = event_receiver.try_recv() {
+                        batch.push(ev);
+                    }
+                    for ev in batch {
+                        if matches!(ev.event, Some(servo_event::Event::FrameReady(_))) {
+                            latest_frame = Some(ev);
+                        } else {
+                            obj.process_servo_event(ev);
+                        }
+                    }
+                    if let Some(frame_ev) = latest_frame {
+                        obj.process_servo_event(frame_ev);
                     }
                 }
             });
@@ -142,11 +173,47 @@ mod imp {
                     let imp = obj.imp();
                     if let Some(servo) = imp.servo_runner.borrow().as_ref() {
                         let scale = obj.device_scale();
-                        servo.motion(logical_to_device(x, scale), logical_to_device(y, scale));
+                        let dx = logical_to_device(x, scale);
+                        let dy = logical_to_device(y, scale);
+                        let pos = (dx.round() as i32, dy.round() as i32);
+                        if imp.last_motion_pos.get() != pos {
+                            imp.last_motion_pos.set(pos);
+                            servo.motion(dx, dy);
+                        }
                     }
                 }
             });
             self.obj().add_controller(motion_controller);
+
+            let focus_controller = gtk::EventControllerFocus::new();
+            let obj_weak = self.obj().downgrade();
+            focus_controller.connect_enter(move |_| {
+                if let Some(obj) = obj_weak.upgrade()
+                    && let Some(servo) = obj.imp().servo_runner.borrow().as_ref()
+                {
+                    servo.set_focused(true);
+                }
+            });
+            let obj_weak = self.obj().downgrade();
+            focus_controller.connect_leave(move |_| {
+                if let Some(obj) = obj_weak.upgrade()
+                    && let Some(servo) = obj.imp().servo_runner.borrow().as_ref()
+                {
+                    servo.set_focused(false);
+                }
+            });
+            self.obj().add_controller(focus_controller);
+
+            self.obj().connect_map(|obj| {
+                if let Some(servo) = obj.imp().servo_runner.borrow().as_ref() {
+                    servo.set_visible(true);
+                }
+            });
+            self.obj().connect_unmap(|obj| {
+                if let Some(servo) = obj.imp().servo_runner.borrow().as_ref() {
+                    servo.set_visible(false);
+                }
+            });
 
             let legacy_controller = gtk::EventControllerLegacy::new();
             let obj_weak = self.obj().downgrade();
@@ -203,7 +270,8 @@ mod imp {
                         && let Some((key, is_character, location)) =
                             imp.key_tables.key_from_keyval(keyval.into_glib())
                     {
-                        servo.key_press(key, is_character, location, keycode, state.bits());
+                        let mods = gdk_modifiers_to_keyboard_types(state);
+                        servo.key_press(key, is_character, location, keycode, mods);
                     }
                 }
                 glib::Propagation::Proceed
@@ -216,7 +284,8 @@ mod imp {
                         && let Some((key, is_character, location)) =
                             imp.key_tables.key_from_keyval(keyval.into_glib())
                     {
-                        servo.key_release(key, is_character, location, keycode, state.bits());
+                        let mods = gdk_modifiers_to_keyboard_types(state);
+                        servo.key_release(key, is_character, location, keycode, mods);
                     }
                 }
             });
@@ -272,6 +341,7 @@ mod imp {
                 servo.shutdown();
             }
             self.memory_texture.replace(None);
+            self.favicon_texture.replace(None);
         }
     }
 
@@ -308,7 +378,23 @@ impl WebView {
     }
 
     pub fn with_user_content_manager(user_content_manager: &UserContentManager) -> Self {
+        Self::with_user_content_manager_and_user_agent(user_content_manager, None)
+    }
+
+    pub fn with_user_content_manager_and_user_agent(
+        user_content_manager: &UserContentManager,
+        user_agent: Option<&str>,
+    ) -> Self {
+        PENDING_USER_AGENT.with(|slot| {
+            *slot.borrow_mut() = user_agent
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        });
         let web_view: Self = glib::Object::builder().build();
+        PENDING_USER_AGENT.with(|slot| {
+            slot.borrow_mut().take();
+        });
         if let Some(runner) = web_view.imp().servo_runner.borrow().as_ref() {
             user_content_manager.attach(runner.clone());
         }
@@ -317,6 +403,16 @@ impl WebView {
             .user_content_manager
             .replace(Some(user_content_manager.clone()));
         web_view
+    }
+
+    pub fn set_dark_theme(&self, dark: bool) {
+        if let Some(servo) = self.imp().servo_runner.borrow().as_ref() {
+            servo.set_theme(dark);
+        }
+    }
+
+    pub fn favicon_texture(&self) -> Option<gdk::MemoryTexture> {
+        self.imp().favicon_texture.borrow().clone()
     }
 
     pub fn user_content_manager(&self) -> Option<UserContentManager> {
@@ -333,6 +429,7 @@ impl WebView {
     pub fn load_url(&self, url: &str) {
         let imp = self.imp();
         imp.load_loop_guard.set(0);
+        imp.favicon_texture.replace(None);
         if let Some(servo) = imp.servo_runner.borrow().as_ref() {
             servo.load_url(url);
         }
@@ -341,6 +438,7 @@ impl WebView {
     pub fn load_html(&self, html: &str, base_url: Option<&str>) {
         let imp = self.imp();
         imp.load_loop_guard.set(0);
+        imp.favicon_texture.replace(None);
         if let Some(servo) = imp.servo_runner.borrow().as_ref() {
             servo.load_html(html, base_url);
         }
@@ -437,6 +535,52 @@ impl WebView {
         )
     }
 
+    pub fn connect_favicon_changed<F: Fn(&Self) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "favicon-changed",
+            false,
+            glib::closure_local!(move |obj: &Self| {
+                f(obj);
+            }),
+        )
+    }
+
+    pub fn connect_status_text_changed<F: Fn(&Self, &str) + 'static>(
+        &self,
+        f: F,
+    ) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "status-text-changed",
+            false,
+            glib::closure_local!(move |obj: &Self, text: String| {
+                f(obj, &text);
+            }),
+        )
+    }
+
+    pub fn connect_fullscreen_changed<F: Fn(&Self, bool) + 'static>(
+        &self,
+        f: F,
+    ) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "fullscreen-changed",
+            false,
+            glib::closure_local!(move |obj: &Self, is_fullscreen: bool| {
+                f(obj, is_fullscreen);
+            }),
+        )
+    }
+
+    pub fn connect_close_requested<F: Fn(&Self) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "close-requested",
+            false,
+            glib::closure_local!(move |obj: &Self| {
+                f(obj);
+            }),
+        )
+    }
+
     fn device_scale(&self) -> f64 {
         if let Some(native) = gtk::prelude::WidgetExt::native(self)
             && let Some(surface) = native.surface()
@@ -526,6 +670,7 @@ impl WebView {
         content.append(&ok_button);
 
         window.set_child(Some(&content));
+        window.set_default_widget(Some(&ok_button));
 
         let responded = Rc::new(Cell::new(false));
         let respond = {
@@ -594,6 +739,7 @@ impl WebView {
         content.append(&buttons);
 
         window.set_child(Some(&content));
+        window.set_default_widget(Some(&ok_button));
 
         let responded = Rc::new(Cell::new(false));
         let respond = {
@@ -619,6 +765,17 @@ impl WebView {
         let entry_clone = entry.clone();
         let respond_ok = respond.clone();
         ok_button.connect_clicked(move |_| respond_ok(true, entry_clone.text().to_string()));
+
+        let esc_ctrl = gtk::EventControllerKey::new();
+        let respond_esc = respond.clone();
+        esc_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gdk::Key::Escape {
+                respond_esc(false, String::new());
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(esc_ctrl);
 
         let respond_close = respond;
         window.connect_close_request(move |_| {
@@ -716,6 +873,7 @@ impl WebView {
         content.append(&buttons);
 
         window.set_child(Some(&content));
+        window.set_default_widget(Some(&ok_button));
 
         let responded = Rc::new(Cell::new(false));
         let respond = {
@@ -747,6 +905,17 @@ impl WebView {
                 pass_clone.text().to_string(),
             )
         });
+
+        let esc_ctrl = gtk::EventControllerKey::new();
+        let respond_esc = respond.clone();
+        esc_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gdk::Key::Escape {
+                respond_esc(false, String::new(), String::new());
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(esc_ctrl);
 
         let respond_close = respond;
         window.connect_close_request(move |_| {
@@ -784,16 +953,22 @@ impl WebView {
 
     fn show_context_menu(&self, request: ContextMenuRequest) {
         let request_id = request.request_id;
+        if request.items.is_empty() {
+            if let Some(servo) = self.imp().servo_runner.borrow().as_ref() {
+                servo.send_context_menu_response(request_id, false, 0);
+            }
+            return;
+        }
         let popover = gtk::Popover::builder()
             .autohide(true)
             .has_arrow(false)
             .build();
         popover.set_parent(self);
 
-        let scale = self.scale_factor().max(1) as f64;
+        let scale = self.device_scale();
         let rect = gtk::gdk::Rectangle::new(
-            (request.x as f64 / scale) as i32,
-            (request.y as f64 / scale) as i32,
+            (request.x as f64 / scale).round() as i32,
+            (request.y as f64 / scale).round() as i32,
             1,
             1,
         );
@@ -844,6 +1019,101 @@ impl WebView {
 
         let popover_cleanup = popover.clone();
         popover.connect_closed(move |_| {
+            popover_cleanup.unparent();
+        });
+
+        popover.popup();
+    }
+
+    fn show_select_element(&self, request: SelectElementRequest) {
+        let request_id = request.request_id;
+        if request.options.is_empty() {
+            if let Some(servo) = self.imp().servo_runner.borrow().as_ref() {
+                servo.send_select_element_response(request_id, false, Vec::new());
+            }
+            return;
+        }
+
+        let popover = gtk::Popover::builder()
+            .autohide(true)
+            .has_arrow(false)
+            .build();
+        popover.set_parent(self);
+
+        let scale = self.device_scale();
+        let rect = gtk::gdk::Rectangle::new(
+            (request.x as f64 / scale).round() as i32,
+            (request.y as f64 / scale).round() as i32,
+            1,
+            1,
+        );
+        popover.set_pointing_to(Some(&rect));
+
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.add_css_class("kestrel-menu");
+
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(320)
+            .min_content_width(180)
+            .build();
+        scroll.set_child(Some(&menu_box));
+        popover.set_child(Some(&scroll));
+
+        let responded = Rc::new(Cell::new(false));
+        let respond = {
+            let obj_weak = self.downgrade();
+            let popover = popover.clone();
+            let responded = responded.clone();
+            move |confirmed: bool, ids: Vec<u32>| {
+                if responded.replace(true) {
+                    return;
+                }
+                if let Some(obj) = obj_weak.upgrade()
+                    && let Some(servo) = obj.imp().servo_runner.borrow().as_ref()
+                {
+                    servo.send_select_element_response(request_id, confirmed, ids);
+                }
+                popover.popdown();
+            }
+        };
+
+        let mut last_group = String::new();
+        for opt in &request.options {
+            if !opt.group_label.is_empty() && opt.group_label != last_group {
+                last_group = opt.group_label.clone();
+                let header = gtk::Label::new(Some(&last_group));
+                header.add_css_class("kestrel-menu-title");
+                header.set_xalign(0.0);
+                menu_box.append(&header);
+            }
+
+            let text = if opt.selected {
+                format!("✓  {}", opt.label)
+            } else {
+                format!("    {}", opt.label)
+            };
+            let btn = gtk::Button::builder()
+                .label(&text)
+                .sensitive(!opt.disabled)
+                .has_frame(false)
+                .build();
+            btn.add_css_class("kestrel-menu-item");
+            if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
+                lbl.set_xalign(0.0);
+            }
+            let opt_id = opt.id;
+            let respond_item = respond.clone();
+            btn.connect_clicked(move |_| respond_item(true, vec![opt_id]));
+            menu_box.append(&btn);
+        }
+
+        let respond_dismiss = respond;
+        let popover_cleanup = popover.clone();
+        popover.connect_closed(move |_| {
+            respond_dismiss(false, Vec::new());
             popover_cleanup.unparent();
         });
 
@@ -988,6 +1258,35 @@ impl WebView {
             }
             servo_event::Event::AdblockBlocked(blocked) => {
                 self.emit_by_name::<()>("adblock-blocked", &[&blocked.url, &blocked.resource_type]);
+            }
+            servo_event::Event::FaviconChanged(fav) => {
+                let expected = (fav.width as usize)
+                    .saturating_mul(fav.height as usize)
+                    .saturating_mul(4);
+                if fav.width > 0 && fav.height > 0 && fav.rgba_data.len() == expected {
+                    let bytes = glib::Bytes::from_owned(fav.rgba_data);
+                    let tex = gdk::MemoryTexture::new(
+                        fav.width as i32,
+                        fav.height as i32,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &bytes,
+                        (fav.width * 4) as usize,
+                    );
+                    self.imp().favicon_texture.replace(Some(tex));
+                    self.emit_by_name::<()>("favicon-changed", &[]);
+                }
+            }
+            servo_event::Event::StatusTextChanged(status) => {
+                self.emit_by_name::<()>("status-text-changed", &[&status.text]);
+            }
+            servo_event::Event::FullscreenChanged(fs) => {
+                self.emit_by_name::<()>("fullscreen-changed", &[&fs.fullscreen]);
+            }
+            servo_event::Event::CloseRequested(_) => {
+                self.emit_by_name::<()>("close-requested", &[]);
+            }
+            servo_event::Event::SelectElementRequest(request) => {
+                self.show_select_element(request);
             }
         }
     }
